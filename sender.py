@@ -2,7 +2,12 @@
 # -*- coding: utf-8 -*-
 
 """
-sender.py – отправка файлов «клавиатурой» с разбивкой на блоки по ~100 KB.
+sender.py – отправка файлов «клавиатурой» с разбивкой на блоки.
+Новая возможность ``--txt`` создаёт куски‑текстовые файлы (UTF‑8,
+Base64) – их удобно копировать в письмо. После создания кусков
+скрипт помещает пустой файл‑‑«маркер» с именем исходного файла в каталог
+``transfered`` – туда позже можно будет вставить полученный из письма
+текст (приёмная программа пока не меняется).
 """
 
 import sys, os, time, base64, argparse, pyautogui, logging, hashlib, shutil, re
@@ -56,7 +61,7 @@ def type_line(line: str):
 
 # ----------------------------------------------------------------------
 #   NEW – вспомогательные функции для режима «повторной отправки»
-CHUNK_PATTERN = re.compile(r"\.part(?P<idx>\d{4})$")
+CHUNK_PATTERN = re.compile(r"\.part(?P<idx>\d{4})")
 
 def _index_from_name(fname: str) -> int:
     """Извлекает номер блока из имени вида <file>.part0001."""
@@ -90,7 +95,8 @@ def _collect_chunks_from_dir(dir_path: str) -> List[Dict]:
 # ----------------------------------------------------------------------
 
 
-def split_file_to_chunks(src_path: str):
+def split_file_to_chunks(src_path: str) -> List[Dict]:
+    """Разбивает файл на бинарные куски (для обычного режима)."""
     chunks_meta = []
     with open(src_path, "rb") as src:
         idx = 0
@@ -115,7 +121,47 @@ def split_file_to_chunks(src_path: str):
             })
     return chunks_meta
 
+
+def split_file_to_txt_chunks(src_path: str) -> List[Dict]:
+    """
+    **Новая функция** – разбивает файл на куски, каждый из которых
+    сохраняется как UTF‑8 текстовый файл, содержащий Base64‑кодировку.
+    Имена файлов: ``<orig>.part0001.txt`` и т.д.
+    Возвращает список метаданных (как в бинарном варианте).
+    """
+    chunks_meta = []
+    basename = os.path.basename(src_path)
+
+    with open(src_path, "rb") as src:
+        idx = 0
+        while True:
+            raw_chunk = src.read(CHUNK_RAW_SIZE)
+            if not raw_chunk:
+                break
+            idx += 1
+
+            # Base64‑кодируем кусок и сохраняем как текст
+            b64_text = base64.b64encode(raw_chunk).decode("utf-8")
+            txt_name = f"{basename}.part{idx:04d}.txt"
+            txt_path = os.path.join(TRANSFER_DIR, txt_name)
+
+            with open(txt_path, "w", encoding="utf-8") as tf:
+                # Для удобства читаемости разбиваем на строки одинаковой длины
+                for line in split_into_chunks(b64_text, CHUNK_SIZE):
+                    tf.write(line + "\n")
+
+            chunks_meta.append({
+                "index":    idx,
+                "name":     txt_name,
+                "path":     txt_path,
+                "size":     len(b64_text),          # размер уже в Base64‑символах
+                "checksum": sha256_bytes(raw_chunk)  # контрольная сумма оригинального куска
+            })
+    return chunks_meta
+
+
 def send_chunk(meta: dict):
+    """Отправка бинарного блока (старый способ)."""
     with open(meta["path"], "rb") as f:
         raw = f.read()
     b64_text = base64.b64encode(raw).decode("ascii")
@@ -134,7 +180,9 @@ def send_chunk(meta: dict):
     type_line("<BLOCKEND>")
     return True
 
-def send_file(full_path: str):
+
+def send_file(full_path: str) -> bool:
+    """Обычная отправка файла (разбивка → имитация ввода)."""
     if not os.path.isfile(full_path):
         logging.error(f"Файл не найден: {full_path}")
         return False
@@ -168,9 +216,10 @@ def send_file(full_path: str):
     type_line(final_msg)
     return True
 
+
 # ----------------------------------------------------------------------
 #   NEW – функция повторной отправки
-def resend_chunks():
+def resend_chunks() -> bool:
     """Повторно отправить все *.part####* файлы, находящиеся в каталоге transfer."""
     chunks_meta = _collect_chunks_from_dir(TRANSFER_DIR)
 
@@ -197,7 +246,7 @@ def resend_chunks():
 
 # --------------------------------------------------------------
 # NEW – «сырой» (raw) режим, аналогичный simple_send.py
-def raw_send_file(path: str):
+def raw_send_file(path: str) -> bool:
     """
     Читает файл как текст (utf‑8) и печатает его полностью,
     сохраняя все пробелы и переводы строк.
@@ -207,7 +256,6 @@ def raw_send_file(path: str):
         logging.error(f"Файл не найден: {path}")
         return False
 
-    # читаем как обычный текст (по умолчанию utf‑8)
     try:
         with open(path, "r", encoding="utf-8") as f:
             text = f.read()
@@ -215,13 +263,8 @@ def raw_send_file(path: str):
         logging.error(f"Не удалось декодировать файл {path} как UTF‑8.")
         return False
 
-    # Выводим небольшие сообщения в лог – аналогично simple_send
     logging.info(f'RAW‑отправка файла «{os.path.basename(path)}» ({len(text)} байт)')
-
-    # Печать «как есть».  Интервал берём из TYPE_INTERVAL,
-    # так же как и для обычных строк в sender2.
     pyautogui.write(text, interval=TYPE_INTERVAL)
-
     logging.info("RAW‑отправка завершена.")
     return True
 # --------------------------------------------------------------
@@ -231,11 +274,16 @@ def main():
     parser = argparse.ArgumentParser(
         description="Отправитель файлов через имитацию ввода клавиатуры."
     )
-    parser.add_argument("files", nargs="*",
-                        help="Путь(и) к файлам, которые нужно передать (режим обычный).")
-    parser.add_argument("--resend", action="store_true",
-                        help="Повторно отправить все блоки из папки 'transfer' без разбиения.")
-    # ----------- наш новый флаг ---------------------------------
+    parser.add_argument(
+        "files",
+        nargs="*",
+        help="Путь(и) к файлам, которые нужно передать (режим обычный)."
+    )
+    parser.add_argument(
+        "--resend",
+        action="store_true",
+        help="Повторно отправить все блоки из папки 'transfer' без разбиения."
+    )
     parser.add_argument(
         "--raw",
         action="store_true",
@@ -244,7 +292,18 @@ def main():
             "без Base64‑кодирования (поведение simple_send.py)."
         ),
     )
-    # -------------------------------------------------------------
+    # ----------------- наш новый флаг ---------------------------------
+    parser.add_argument(
+        "--txt",
+        action="store_true",
+        help=(
+            "Создать текстовые куски (UTF‑8, Base64) из указанных файлов. "
+            "Каждый кусок сохраняется в каталоге 'transfer' как *.partXXXX.txt. "
+            "После создания будет помещён пустой файл‑маркер с именем исходного файла "
+            "в каталог 'transfered'."
+        ),
+    )
+    # -----------------------------------------------------------------
     args = parser.parse_args()
 
     logging.info("=== Отправитель запущен ===")
@@ -255,30 +314,58 @@ def main():
     pyautogui.PAUSE = 0
 
     # -------------------------------------------------------------
-    # Если включён режим RAW – обрабатываем файлы отдельно и выходим.
+    # --txt mode -----------------------------------------------------------------
+    if args.txt:
+        if not args.files:
+            parser.error("Для режима --txt необходимо указать хотя бы один файл.")
+        for path in args.files:
+            logging.info(f"Создаём текстовые куски для: {path}")
+            txt_chunks = split_file_to_txt_chunks(path)
+
+            # перемещаем готовые *.partXXXX.txt в каталог transfered как «пустой‑маркер»
+            marker_path = os.path.join(
+                TRANSFERED_DIR,
+                os.path.basename(path)          # просто имя оригинального файла
+            )
+            open(marker_path, "w", encoding="utf-8").close()   # пустой файл‑маркер
+
+            logging.info(
+                f"Создано {len(txt_chunks)} текстовых кусков; "
+                f"поставлен маркер «{marker_path}»."
+            )
+
+        # После создания кусков всё равно посылаем завершающий маркер,
+        # чтобы получатель знал, что передача закончена.
+        logging.info("Отправка сигнала завершения (<TRANSMISSION_END>)")
+        type_line("<TRANSMISSION_END>")
+        logging.info("=== Отправитель закончил работу (TXT) ===")
+        return
+    # -------------------------------------------------------------------------
+
     if args.raw:
         if not args.files:
             parser.error("Для режима --raw необходимо указать хотя бы один файл.")
         for path in args.files:
             logging.info(f"Подготовка к RAW‑отправке: {path}")
             raw_send_file(path)
-        # После RAW‑отправки всё равно посылаем завершающий маркер,
-        # как и в обычном режиме.
+
         logging.info("Отправка сигнала завершения (<TRANSMISSION_END>)")
         type_line("<TRANSMISSION_END>")
         logging.info("=== Отправитель закончил работу (RAW) ===")
         return
-    # -------------------------------------------------------------
+    # -------------------------------------------------------------------------
 
     if args.resend:
-        # Если пользователь указал оригинальный файл, после повторной отправки добавим контрольную сумму.
         if not resend_chunks():
             logging.error("Повторная передача завершилась с ошибкой.")
         elif args.files:                     # файлы заданы – считаем их контрольную сумму
             whole_path = args.files[0]
             with open(whole_path, "rb") as f:
                 whole_checksum = sha256_bytes(f.read())
-            final_msg = f'<FILECHECKSUM name="{os.path.basename(whole_path)}" checksum="{whole_checksum}">'
+            final_msg = (
+                f'<FILECHECKSUM name="{os.path.basename(whole_path)}" '
+                f'checksum="{whole_checksum}">'
+            )
             logging.info("Отправляем контрольную сумму после повторной передачи")
             type_line(final_msg)
 
@@ -296,7 +383,6 @@ def main():
     # сообщение о завершении передачи
     logging.info("Отправка сигнала завершения (<TRANSMISSION_END>)")
     type_line("<TRANSMISSION_END>")
-
     logging.info("=== Отправитель закончил работу ===")
 
 
@@ -305,5 +391,5 @@ if __name__ == "__main__":
         main()
     except KeyboardInterrupt:
         logging.info("\nПрервано пользователем (Ctrl+C).")
-    except Exception as exc:
+    except Exception as exc:                     # pragma: no cover
         logging.exception(f"Критическая ошибка: {exc}")

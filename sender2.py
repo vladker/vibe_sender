@@ -11,7 +11,7 @@ from typing import List, Dict
 # ----------------------------------------------------------------------
 # Конфигурация
 CHUNK_SIZE      = 60          # символов Base64 в одной строке (не меняем)
-START_DELAY     = 7             # секунд на переключение фокуса
+START_DELAY     = 7           # секунд на переключение фокуса
 TYPE_INTERVAL   = 0.01        # задержка между клавишами
 POST_CHUNK_WAIT = 0.01
 
@@ -195,6 +195,38 @@ def resend_chunks():
 # ----------------------------------------------------------------------
 
 
+# --------------------------------------------------------------
+# NEW – «сырой» (raw) режим, аналогичный simple_send.py
+def raw_send_file(path: str):
+    """
+    Читает файл как текст (utf‑8) и печатает его полностью,
+    сохраняя все пробелы и переводы строк.
+    Поведение максимально приближено к простому скрипту ``simple_send.py``.
+    """
+    if not os.path.isfile(path):
+        logging.error(f"Файл не найден: {path}")
+        return False
+
+    # читаем как обычный текст (по умолчанию utf‑8)
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            text = f.read()
+    except UnicodeDecodeError:
+        logging.error(f"Не удалось декодировать файл {path} как UTF‑8.")
+        return False
+
+    # Выводим небольшие сообщения в лог – аналогично simple_send
+    logging.info(f'RAW‑отправка файла «{os.path.basename(path)}» ({len(text)} байт)')
+
+    # Печать «как есть».  Интервал берём из TYPE_INTERVAL,
+    # так же как и для обычных строк в sender2.
+    pyautogui.write(text, interval=TYPE_INTERVAL)
+
+    logging.info("RAW‑отправка завершена.")
+    return True
+# --------------------------------------------------------------
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Отправитель файлов через имитацию ввода клавиатуры."
@@ -203,6 +235,16 @@ def main():
                         help="Путь(и) к файлам, которые нужно передать (режим обычный).")
     parser.add_argument("--resend", action="store_true",
                         help="Повторно отправить все блоки из папки 'transfer' без разбиения.")
+    # ----------- наш новый флаг ---------------------------------
+    parser.add_argument(
+        "--raw",
+        action="store_true",
+        help=(
+            "Отправлять указанные файлы «как есть», без разбивки на части и "
+            "без Base64‑кодирования (поведение simple_send.py)."
+        ),
+    )
+    # -------------------------------------------------------------
     args = parser.parse_args()
 
     logging.info("=== Отправитель запущен ===")
@@ -211,6 +253,22 @@ def main():
 
     pyautogui.FAILSAFE = True
     pyautogui.PAUSE = 0
+
+    # -------------------------------------------------------------
+    # Если включён режим RAW – обрабатываем файлы отдельно и выходим.
+    if args.raw:
+        if not args.files:
+            parser.error("Для режима --raw необходимо указать хотя бы один файл.")
+        for path in args.files:
+            logging.info(f"Подготовка к RAW‑отправке: {path}")
+            raw_send_file(path)
+        # После RAW‑отправки всё равно посылаем завершающий маркер,
+        # как и в обычном режиме.
+        logging.info("Отправка сигнала завершения (<TRANSMISSION_END>)")
+        type_line("<TRANSMISSION_END>")
+        logging.info("=== Отправитель закончил работу (RAW) ===")
+        return
+    # -------------------------------------------------------------
 
     if args.resend:
         # Если пользователь указал оригинальный файл, после повторной отправки добавим контрольную сумму.
